@@ -1,0 +1,498 @@
+Only in src/EA_Sentinel_XAU_V72: CHANGELOG_V73.md
+diff -ru orig_V72/Experts/EA_Sentinel.mq5 src/EA_Sentinel_XAU_V72/Experts/EA_Sentinel.mq5
+--- orig_V72/Experts/EA_Sentinel.mq5	2026-12-04 16:54:59.872267124 +0700
++++ src/EA_Sentinel_XAU_V72/Experts/EA_Sentinel.mq5	2026-12-04 17:03:27.470030177 +0700
+@@ -130,6 +130,23 @@
+ //--- pending utk order berikutnya (diisi OnTick sebelum OrderSend)
+ double   g_pendingRiskUsd = 0.0;
+ string   g_pendingNews    = "NONE";
++//--- V73: risiko USD per 1.0 lot (dari OrderCalcProfit entry->SL) dan SL
++//--- awal order yang sedang dikirim. Risiko jurnal = riskPerLot x volume
++//--- deal IN yang BENAR-BENAR terisi (partial fill ikut terhitung benar).
++double   g_pendingRiskPerLot = 0.0;
++double   g_pendingSL         = 0.0;
++//--- V73 MULTI-PAIR: konteks jurnal PER ORDER (kunci = ticket order).
++//--- OnTradeTransaction baru diproses SETELAH loop entry selesai; bila 1
++//--- bar mengirim order beberapa pair, variabel g_pending* hanya berisi
++//--- pair TERAKHIR -> risiko/SL/berita pair lain salah. Antrian ini
++//--- mencocokkan deal ke order aslinya lewat DEAL_ORDER.
++#define V73_PND_MAX 32
++ulong    g_pndOrder[V73_PND_MAX];
++double   g_pndRiskPerLot[V73_PND_MAX];
++double   g_pndRiskUsd[V73_PND_MAX];
++double   g_pndSL[V73_PND_MAX];
++string   g_pndNews[V73_PND_MAX];
++int      g_pndHead = 0;
+ 
+ //--- STEP 69.13: PAIR DINAMIS — kandidat hasil scan SEMUA pair broker
+ //--- (ScanPairKandidat, SymbolResolver); bukan lagi 3 pair config.
+@@ -903,13 +920,18 @@
+ //--- V72 P0: persistensi baseline risiko harian lintas restart terminal/EA.
+ //--- Global Variables terminal di-scope ke login + magic; baseline hanya
+ //--- dipulihkan bila tanggal server broker masih sama.
++//--- V73: login dipakai utuh (long) - cast (int) memotong login > 2^31.
+ string DailyStateKey(const string suffix)
+   {
+-   return "SNT72_" + IntegerToString((int)AccountInfoInteger(ACCOUNT_LOGIN)) +
++   return "SNT72_" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) +
+           "_" + IntegerToString(g_cfg.magic) + "_" + suffix;
+   }
+ void DailyStateSimpan()
+   {
++   //--- V73: login 0 = terminal belum terhubung -> jangan tulis key palsu
++   //--- tester: GV tester terpisah & sementara -> tidak perlu disimpan
++   if(g_isTester || AccountInfoInteger(ACCOUNT_LOGIN) <= 0)
++      return;
+    GlobalVariableSet(DailyStateKey("STAMP"), (double)g_dayStamp);
+    GlobalVariableSet(DailyStateKey("EQUITY"), g_dayStartEquity);
+    GlobalVariableSet(DailyStateKey("STOP"), g_emergencyStopSampaiHariBaru ? 1.0 : 0.0);
+@@ -917,6 +939,8 @@
+   }
+ bool DailyStatePulihkan(const long stamp)
+   {
++   if(g_isTester || AccountInfoInteger(ACCOUNT_LOGIN) <= 0)
++      return false;
+    string ks = DailyStateKey("STAMP");
+    string ke = DailyStateKey("EQUITY");
+    if(!GlobalVariableCheck(ks) || !GlobalVariableCheck(ke))
+@@ -932,6 +956,57 @@
+    return true;
+   }
+ 
++//--- V73: simpan konteks jurnal order yang BARU terkirim (per ticket order)
++void PendingOrderSimpan(const ulong orderTicket)
++  {
++   if(orderTicket == 0)
++      return;
++   g_pndOrder[g_pndHead]      = orderTicket;
++   g_pndRiskPerLot[g_pndHead] = g_pendingRiskPerLot;
++   g_pndRiskUsd[g_pndHead]    = g_pendingRiskUsd;
++   g_pndSL[g_pndHead]         = g_pendingSL;
++   g_pndNews[g_pndHead]       = g_pendingNews;
++   g_pndHead = (g_pndHead + 1) % V73_PND_MAX;
++  }
++int PendingOrderCari(const ulong orderTicket)
++  {
++   if(orderTicket == 0)
++      return -1;
++   for(int i = 0; i < V73_PND_MAX; i++)
++      if(g_pndOrder[i] == orderTicket)
++         return i;
++   return -1;
++  }
++
++//--- V73: SATU titik sinkron baseline harian (OnInit, rollover Pipeline,
++//--- ganti akun OnTimer). Urutan: (1) waktu server belum ada -> tunda;
++//--- (2) state hari ini tersimpan utk akun ini -> PULIHKAN (termasuk
++//--- emergency stop); (3) selain itu baseline baru + simpan.
++//--- return true bila hari/akun benar-benar berganti (bukan restore).
++bool DailyStateSinkron(const string asal)
++  {
++   long stamp = (long)TimeCurrent() / 86400;
++   if(stamp <= 0)
++      return false; // belum ada waktu server (terminal baru start) - tunda ke tick
++   if(DailyStatePulihkan(stamp))
++     {
++      Print("V73_DAILY_STATE[", asal, "]: baseline dipulihkan equity=",
++            DoubleToString(g_dayStartEquity, 2),
++            " emergencyStop=", (g_emergencyStopSampaiHariBaru ? "ON" : "OFF"));
++      return false;
++     }
++   bool stopLama = g_emergencyStopSampaiHariBaru;
++   g_dayStamp = stamp;
++   g_dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
++   g_emergencyStopSampaiHariBaru = false;
++   if(stopLama)
++      Print("EMERGENCY_STOP LEWAT: hari baru - entry boleh jalan lagi");
++   DailyStateSimpan();
++   Print("V73_DAILY_STATE[", asal, "]: baseline baru equity=",
++         DoubleToString(g_dayStartEquity, 2));
++   return true;
++  }
++
+ 
+ string ReadTokenFile()
+   {
+@@ -1042,18 +1117,9 @@
+          (StringLen(g_token) > 4 ? "****" + StringSubstr(g_token, StringLen(g_token) - 4) : g_token),
+          ") - Terisi otomatis");
+ 
+-   long todayStampV72 = (long)TimeCurrent() / 86400;
+-   if(!DailyStatePulihkan(todayStampV72))
+-     {
+-      g_dayStamp = todayStampV72;
+-      g_dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+-      g_emergencyStopSampaiHariBaru = false;
+-      DailyStateSimpan();
+-      Print("V72_DAILY_STATE: baseline baru disimpan equity=", DoubleToString(g_dayStartEquity, 2));
+-     }
+-   else
+-      Print("V72_DAILY_STATE: baseline dipulihkan equity=", DoubleToString(g_dayStartEquity, 2),
+-            " emergencyStop=", (g_emergencyStopSampaiHariBaru ? "ON" : "OFF"));
++   //--- V73: bila TimeCurrent() belum ada (0), sinkron ditunda ke tick
++   //--- pertama (Pipeline) - TIDAK membuat baseline palsu stamp 0.
++   DailyStateSinkron("OnInit");
+    //--- STEP 70.8: pagar per pair - rugi terealisasi hari ini dimuat
+    //--- dari history (EA restart tidak menganggap hari ini kosong)
+    PagarMuatHistory();
+@@ -2424,10 +2490,13 @@
+     g_shadowSLn = 0;
+     g_pagarN = 0;
+     PagarMuatHistory();
+-    g_dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+-    g_dayStamp = (long)TimeCurrent() / 86400;
++    //--- V73: akun baru -> pulihkan state hari ini milik akun itu bila
++    //--- ada (mis. kembali ke akun yang sudah kena stop darurat hari ini);
++    //--- kalau tidak ada, baseline baru. Dulu selalu reset -> stop hilang.
++    g_dayStamp = 0;
++    g_dayStartEquity = 0.0;
+     g_emergencyStopSampaiHariBaru = false;
+-    DailyStateSimpan();
++    DailyStateSinkron("GantiAkun");
+     for(int kR20 = 0; kR20 < 7; kR20++)
+       g_kelasCount[kR20] = 0;
+     MuatKandidat();
+@@ -2503,14 +2572,31 @@
+    //--- V72 P0: catat identitas posisi dari deal aktual, bukan rs.order.
+    //--- Dipanggil juga untuk partial fill; beberapa deal IN dapat merujuk
+    //--- posisi yang sama sehingga hindari duplikasi tracker.
+-   if(entry == DEAL_ENTRY_IN && posId > 0 && FindTrkIndex(posId) < 0)
+-     {
+-      g_trkPos[g_trkHead]  = posId;
+-      g_trkRisk[g_trkHead] = g_pendingRiskUsd;
+-      g_trkSL[g_trkHead]   = 0.0; // SL aktual dibaca dari posisi saat dibutuhkan
+-      g_trkNews[g_trkHead] = g_pendingNews;
+-      g_trkTime[g_trkHead] = TimeCurrent();
+-      g_trkHead = (g_trkHead + 1) % STBAYU01_MAX_TRACK;
++   //--- V73: risiko = riskPerLot x volume deal IN yang terisi; deal IN
++   //--- berikutnya utk posisi yang sama (partial fill multi-deal) MENAMBAH
++   //--- risiko tracker yang ada, bukan diabaikan / dibuat ganda.
++   if(entry == DEAL_ENTRY_IN && posId > 0)
++     {
++      double volIn = HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
++      //--- konteks dari order ASLI deal ini; fallback ke g_pending* (lama)
++      int piV73 = PendingOrderCari((ulong)HistoryDealGetInteger(trans.deal, DEAL_ORDER));
++      double rplIn  = (piV73 >= 0) ? g_pndRiskPerLot[piV73] : g_pendingRiskPerLot;
++      double rUsdIn = (piV73 >= 0) ? g_pndRiskUsd[piV73]    : g_pendingRiskUsd;
++      double slIn   = (piV73 >= 0) ? g_pndSL[piV73]         : g_pendingSL;
++      string nwIn   = (piV73 >= 0) ? g_pndNews[piV73]       : g_pendingNews;
++      double riskIn = (rplIn > 0.0) ? rplIn * volIn : rUsdIn;
++      int tiIn = FindTrkIndex(posId);
++      if(tiIn < 0)
++        {
++         g_trkPos[g_trkHead]  = posId;
++         g_trkRisk[g_trkHead] = riskIn;
++         g_trkSL[g_trkHead]   = slIn; // SL awal order (jurnal)
++         g_trkNews[g_trkHead] = nwIn;
++         g_trkTime[g_trkHead] = TimeCurrent();
++         g_trkHead = (g_trkHead + 1) % STBAYU01_MAX_TRACK;
++        }
++      else if(rplIn > 0.0)
++         g_trkRisk[tiIn] += riskIn;
+      }
+    if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_OUT_BY)
+       return;
+@@ -2527,11 +2613,14 @@
+    bool isBuy = !dealBuy;   // deal penutup arahnya kebalikan posisi
+ 
+    //--- harga entry dari deal IN posisi ini (riwayat asli, bukan karangan)
++   //--- V73: partial fill bisa > 1 deal IN -> lot = total volume IN,
++   //--- entry = harga rata-rata tertimbang volume (dulu deal IN pertama).
+    double entryPrice = 0.0;
+    double lot = vol;
+    if(HistorySelectByPosition(posId))
+      {
+       int total = HistoryDealsTotal();
++      double volSum = 0.0, pxVol = 0.0;
+       for(int i = 0; i < total; i++)
+         {
+          ulong d = HistoryDealGetTicket(i);
+@@ -2539,11 +2628,16 @@
+             continue;
+          if(HistoryDealGetInteger(d, DEAL_ENTRY) == DEAL_ENTRY_IN)
+            {
+-            entryPrice = HistoryDealGetDouble(d, DEAL_PRICE);
+-            lot = HistoryDealGetDouble(d, DEAL_VOLUME);
+-            break;
++            double vIn = HistoryDealGetDouble(d, DEAL_VOLUME);
++            volSum += vIn;
++            pxVol  += HistoryDealGetDouble(d, DEAL_PRICE) * vIn;
+            }
+         }
++      if(volSum > 0.0)
++        {
++         entryPrice = pxVol / volSum;
++         lot = volSum;
++        }
+      }
+ 
+    //--- alasan exit ASLI dari deal (bukan karangan)
+@@ -2649,8 +2743,9 @@
+    if(newsJson == "NONE" || StringLen(newsJson) == 0)
+       newsJson = "TIDAK ADA BERITA";
+ 
+-   string tid = "live-" + IntegerToString((int)posId) + "-" +
+-                IntegerToString((int)trans.deal);
++   //--- V73: tanpa cast (int) - ID posisi/deal bisa > 2^31 (ID terpotong/duplikat)
++   string tid = "live-" + IntegerToString(posId) + "-" +
++                IntegerToString((long)trans.deal);
+    string json = "{";
+    json += "\"id\":\"" + tid + "\"";
+    json += ",\"time\":\"" + TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS) + "\"";
+diff -ru orig_V72/Include/Eksekusi/Pipeline.mqh src/EA_Sentinel_XAU_V72/Include/Eksekusi/Pipeline.mqh
+--- orig_V72/Include/Eksekusi/Pipeline.mqh	2026-12-04 16:54:59.872903779 +0700
++++ src/EA_Sentinel_XAU_V72/Include/Eksekusi/Pipeline.mqh	2026-12-04 17:03:22.482029881 +0700
+@@ -49,6 +49,7 @@
+          g_statusOverride = ""; // status heartbeat normal lagi
+          //--- STEP 69.11: AKTIFKAN LAGI melepas juga stop darurat
+          g_emergencyStopSampaiHariBaru = false;
++         DailyStateSimpan(); // V73: tanpa ini restart memulihkan stop=ON lagi
+          Print("KILL CLEARED - AKTIFKAN LAGI dari NEXT, autopilot jalan lagi");
+          Comment("STBAYU01 AKTIF - Autopilot jalan lagi");
+         }
+@@ -168,6 +169,32 @@
+    //--- (dailyMaxLossPercent) — semuanya dari StrategyConfig.
+    ManagePositions();
+ 
++   //--- V73: ROLLOVER HARIAN DIPINDAH KE SINI - SEBELUM cek pagar.
++   //--- Dulu cek pagar jalan duluan: tick pertama hari baru membandingkan
++   //--- equity dgn baseline KEMARIN -> rugi kemarin bisa memicu
++   //--- CloseAllEmergency palsu di hari baru. Komentar lama sudah
++   //--- menyatakan "rollover HARUS sebelum cek emergency" tapi kodenya
++   //--- terbalik. Sinkron juga menangani baseline yang tertunda saat
++   //--- OnInit (TimeCurrent belum tersedia) dan memulihkan state tersimpan.
++   long dayStamp = (long)TimeCurrent() / 86400;
++   if(dayStamp > 0 && dayStamp != g_dayStamp)
++     {
++      bool hariBaruNyata = (g_dayStamp > 0); // 0 = init tertunda, bukan ganti hari
++      bool baselineBaru = DailyStateSinkron("Rollover");
++      if(hariBaruNyata && baselineBaru)
++        {
++         //--- STEP 70.8 + 71.5: ganti hari (waktu server broker) -> reset
++         //--- pagar per pair SATU tempat di FenceGuard
++         FenceGantiHari();
++         //--- STEP 70.15: SAFE_MODE badai dilepas ganti hari
++         if(g_safeModeBadai)
++           {
++            g_safeModeBadai = false;
++            Print("SAFE_MODE_BADAI LEWAT: ganti hari - entry boleh jalan lagi (70.15)");
++           }
++        }
++     }
++
+    //--- STEP 69.11: TITIK DARURAT — dipanggil per tick setelah
+    //--- ExitManager (d) / zona RiskManager (e), SEBELUM Entry (f).
+    //--- Urutan a-h TIDAK berubah; hanya pemanggilan darurat ini
+@@ -185,39 +212,16 @@
+       if(kodeFence > 0)
+         {
+          g_emergencyStopSampaiHariBaru = true;
++         //--- V73: SIMPAN segera (klaim V72 tapi belum ada di kode) -
++         //--- restart terminal setelah ini tetap memblokir entry hari ini.
++         DailyStateSimpan();
+          Print("TUTUP_DARURAT dipicu (", fenceAlasan,
+                ") — CloseAllEmergency");
+          CloseAllEmergency();
+          return; // tidak ada entry baru
+         }
+      }
+-   //--- rollover harian HARUS sebelum cek emergency: kalau tidak,
+-   //--- emergency stop hari ini tidak pernah dilepas (EA beku
+-   //--- permanen - terkuak backtest 6 bulan STEP 70.12)
+-
+-   long dayStamp = (long)TimeCurrent() / 86400;
+-   if(dayStamp != g_dayStamp)
+-     {
+-      g_dayStamp = dayStamp;
+-      g_dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+-      //--- STEP 70.8 + 71.5: ganti hari (waktu server broker) -> reset
+-      //--- pagar per pair SATU tempat di FenceGuard
+-      FenceGantiHari();
+-      //--- STEP 69.11: hari baru -> stop darurat dilepas (pagar luar
+-      //--- hanya berlaku hari yang sama)
+-      if(g_emergencyStopSampaiHariBaru)
+-        {
+-         g_emergencyStopSampaiHariBaru = false;
+-         Print("EMERGENCY_STOP LEWAT: hari baru - entry boleh jalan lagi");
+-        }
+-      DailyStateSimpan(); // V72: simpan baseline & status setelah rollover
+-      //--- STEP 70.15: SAFE_MODE badai dilepas ganti hari
+-      if(g_safeModeBadai)
+-        {
+-         g_safeModeBadai = false;
+-         Print("SAFE_MODE_BADAI LEWAT: ganti hari - entry boleh jalan lagi (70.15)");
+-        }
+-     }
++   //--- (V73: rollover harian sudah dijalankan di atas, sebelum cek pagar)
+    if(g_emergencyStopSampaiHariBaru)
+       return; // STEP 69.11: tanpa entry baru sampai hari baru / AKTIFKAN LAGI
+ 
+@@ -577,7 +581,6 @@
+         }
+       if(faktorKorelasi < 1.0)
+          Print("CORR_LOT_50_", base, ": ", ketCorr71, " (71.7)");
+-      g_pendingRiskUsd = eq * g_cfg.riskPercent / 100.0;
+       g_pendingNews    = NewsAtEntryLabel(base);
+       //--- STEP 70.13: lot trade berikutnya pair itu -50% (spike
+       //--- berlawanan: slippage > 10 pips / spread spike sebelumnya)
+@@ -617,11 +620,24 @@
+          FaktaCatatBlok(base, "LOT_SKIP_FAKTOR", g_cfg.faktaBlokThrottleDetik);
+          continue;
+         }
++      //--- V73: konteks jurnal dari LOT AKHIR (setelah faktor korelasi/
++      //--- spike/badai/news) dan jarak SL nyata. Dulu risiko = 0.65% x
++      //--- equity walau lot dipotong 50% -> resultR jurnal terlalu kecil.
++      double rugiSl1Lot = 0.0;
++      g_pendingSL = sl;
++      g_pendingRiskPerLot = 0.0;
++      if(OrderCalcProfit(sig.isBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, symFinal,
++                         1.0, hargaEksekusi, sl, rugiSl1Lot) && rugiSl1Lot < 0.0)
++         g_pendingRiskPerLot = -rugiSl1Lot;
++      g_pendingRiskUsd = (g_pendingRiskPerLot > 0.0)
++                         ? g_pendingRiskPerLot * lotKorelasi
++                         : eq * g_cfg.riskPercent / 100.0; // fallback lama
+       //--- STEP 718: SendMarketOrder SEKALI + catat JALUR (A=S/R,
+       //--- B=Pullback) utk posisi baru (dari keputusan jalur71 saat
+       //--- entry ini, bukan tebakan NEXT)
+       if(SendMarketOrder(base, symbol, sig.isBuy, lotKorelasi, sl))
+         {
++         PendingOrderSimpan(g_lastOrderTicket); // V73: konteks jurnal per order
+          ulong tiketBaru71 = 0;
+          for(int jp71 = PositionsTotal() - 1; jp71 >= 0; jp71--)
+            {
+diff -ru orig_V72/Include/Eksekusi/SendOrder.mqh src/EA_Sentinel_XAU_V72/Include/Eksekusi/SendOrder.mqh
+--- orig_V72/Include/Eksekusi/SendOrder.mqh	2026-12-04 16:54:59.872870031 +0700
++++ src/EA_Sentinel_XAU_V72/Include/Eksekusi/SendOrder.mqh	2026-12-04 17:03:21.010029793 +0700
+@@ -27,6 +27,9 @@
+ int g_delayN = 0;
+ int g_delayIdx = 0;
+ int g_delayMsAvg = 0;
++//--- V73: ticket order terakhir yang SUKSES (0 = gagal) - kunci antrian
++//--- konteks jurnal per order (multi-pair, lihat PendingOrderSimpan)
++ulong g_lastOrderTicket = 0;
+ 
+ //--- STEP 70.8 (akar kunci bocor diperbaiki): order dikirim ke
+ //--- SIMBOL PAIR SINYAL (dulu selalu g_symbol = simbol chart, sehingga
+@@ -94,6 +97,7 @@
+                 ORDER_FILLING_FOK;
+    bool ok = false;
+    int delayMs = 0;
++   g_lastOrderTicket = 0;
+    for(int fc2 = 0; fc2 < 3 && !ok; fc2++)
+      {
+       rq.type_filling = fillAlt[fc2];
+@@ -136,6 +140,7 @@
+    if(ok && (rs.retcode == TRADE_RETCODE_DONE || rs.retcode == TRADE_RETCODE_PLACED ||
+              rs.retcode == TRADE_RETCODE_DONE_PARTIAL))
+      {
++      g_lastOrderTicket = rs.order; // V73: ticket ORDER (bukan position ID)
+       Print("STBAYU01 ORDER OK ", (isBuy ? "BUY" : "SELL"), " lot=", DoubleToString(lot, 2),
+             " entry~", DoubleToString(rq.price, 5), " SL=", DoubleToString(sl, 5),
+             " TP=", DoubleToString(rq.tp, 1), " magic=", g_cfg.magic);
+diff -ru orig_V72/Include/NewsGate.mqh src/EA_Sentinel_XAU_V72/Include/NewsGate.mqh
+--- orig_V72/Include/NewsGate.mqh	2026-12-04 16:54:59.872829707 +0700
++++ src/EA_Sentinel_XAU_V72/Include/NewsGate.mqh	2026-12-04 16:56:30.937018739 +0700
+@@ -79,6 +79,37 @@
+  }
+ 
+ //+------------------------------------------------------------------+
++//| V73: baca boolean JSON "key": true/false TOLERAN spasi/newline.  |
++//| Dulu hanya cocok persis "highActive":true tanpa spasi -> respons  |
++//| sah "highActive": true dianggap TIDAK VALID (lanjut kalender),   |
++//| dan di NewsAtEntryLabel dianggap tidak ada HIGH.                  |
++//| return 1 = true, 0 = false, -1 = key tidak ada / nilai bukan bool |
++//+------------------------------------------------------------------+
++int NewsJsonBool(const string body, const string key)
++  {
++   string pola = "\"" + key + "\"";
++   int p = StringFind(body, pola);
++   if(p < 0)
++      return -1;
++   int n = StringLen(body);
++   int i = p + StringLen(pola);
++   while(i < n && (StringGetCharacter(body, i) == ' ' || StringGetCharacter(body, i) == '\t' ||
++                   StringGetCharacter(body, i) == '\r' || StringGetCharacter(body, i) == '\n'))
++      i++;
++   if(i >= n || StringGetCharacter(body, i) != ':')
++      return -1;
++   i++;
++   while(i < n && (StringGetCharacter(body, i) == ' ' || StringGetCharacter(body, i) == '\t' ||
++                   StringGetCharacter(body, i) == '\r' || StringGetCharacter(body, i) == '\n'))
++      i++;
++   if(StringSubstr(body, i, 4) == "true")
++      return 1;
++   if(StringSubstr(body, i, 5) == "false")
++      return 0;
++   return -1;
++  }
++
++//+------------------------------------------------------------------+
+ //| CheckSTBAYU01News                                                |
+ //+------------------------------------------------------------------+
+ NewsCheck CheckSTBAYU01News(string base, string nextApiUrl)
+@@ -108,8 +139,9 @@
+       int res = WebRequest("GET", nextApiUrl + "/api/news", "", 5000, post, result, resultHeaders);
+       if(res == 200)
+         {
+-         string body = CharArrayToString(result);
+-         if(StringFind(body, "\"highActive\":true") >= 0)
++         string body = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
++         int highV73 = NewsJsonBool(body, "highActive");
++         if(highV73 == 1)
+            {
+             n.blackout = true;
+             n.tingkat = "HIGH";
+@@ -118,7 +150,7 @@
+            }
+          //--- V72 P0: respons HTTP 200 tanpa field highActive true/false
+          //--- bukan bukti aman; anggap sumber tidak valid dan lanjut fallback.
+-         if(StringFind(body, "\"highActive\":false") >= 0)
++         if(highV73 == 0)
+            {
+             n.alasan = "NEWS_NEXT_VALID_NO_BLACKOUT";
+             return n;
+@@ -197,9 +229,21 @@
+       return n;
+      }
+    n.blackout = false;
+-   n.alasan = (g_isTester ? "NEWS_TESTER_CALENDAR_BYPASS" : "NEWS_CALENDAR_CHECKED_NO_HIGH");
+-   if(g_isTester)
+-      Print("V72_NEWS_TESTER_BYPASS: ", base, " kalender tidak tersedia di tester");
++   //--- V73: label & log bypass HANYA bila kalender memang tidak tersedia;
++   //--- dulu tiap bar tester mencetak "kalender tidak tersedia" walau
++   //--- kalender sukses dicek (log menyesatkan + spam per bar).
++   if(calendarAvailableV72)
++      n.alasan = "NEWS_CALENDAR_CHECKED_NO_HIGH";
++   else
++     {
++      n.alasan = "NEWS_TESTER_CALENDAR_BYPASS";
++      static datetime s_lastBypassLog = 0;
++      if(TimeCurrent() - s_lastBypassLog >= 86400)
++        {
++         s_lastBypassLog = TimeCurrent();
++         Print("V72_NEWS_TESTER_BYPASS: ", base, " kalender tidak tersedia di tester");
++        }
++     }
+    return n;
+   }
+ 
+@@ -226,8 +270,8 @@
+      {
+       string body = CharArrayToString(result, 0, ArraySize(result), CP_UTF8);
+       //--- field "highActive":true dari NewsGate -> berita HIGH aktif
+-      int p = StringFind(body, "\"highActive\":true");
+-      if(p >= 0)
++      int p = StringFind(body, "\"highActive\""); // V73: posisi key
++      if(NewsJsonBool(body, "highActive") == 1)
+         {
+          //--- ambil judul event berikutnya ("title":"...") terdekat
+          int t = StringFind(body, "\"title\":\"", p);
+@@ -260,7 +304,7 @@
+    for(int c = 0; c < 2; c++)
+      {
+       MqlCalendarValue vals[];
+-      if(CalendarValueHistory(vals, from, to, NULL, curs[c]))
++      if(CalendarValueHistory(vals, from, to, NULL, curs[c]) > 0) // V73: int (-1 = error)
+         {
+          for(int i = 0; i < ArraySize(vals); i++)
+            {
